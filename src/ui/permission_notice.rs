@@ -55,12 +55,13 @@ pub(crate) fn card(ui: &mut Ui, p: &Palette, state: &State, key_trouble: &str, a
             ui.add_space(2.0);
             line(ui, &notice.says);
             let has_steps = !notice.steps.is_empty();
-            if has_steps && state.steps {
+            let open_steps = state.steps == Some(notice.need);
+            if has_steps && open_steps {
                 steps(ui, &notice.steps, 13.0, words);
             }
-            if notice.need == Need::Mic && !state.access.keys {
+            if let Some(also) = permissions::also_keys(state) {
                 ui.add_space(3.0);
-                line(ui, permissions::THEN_KEYS);
+                line(ui, also);
             }
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
@@ -77,7 +78,7 @@ pub(crate) fn card(ui: &mut Ui, p: &Palette, state: &State, key_trouble: &str, a
                         actions.push(UiAction::AskPermission(notice.need));
                     }
                 }
-                if has_steps && !state.steps && widgets::ghost_btn(ui, p, "Steps", true).clicked() {
+                if has_steps && !open_steps && widgets::ghost_btn(ui, p, "Steps", true).clicked() {
                     actions.push(UiAction::ShowPermissionSteps);
                 }
                 if widgets::ghost_btn(ui, p, "Not now", true).clicked() {
@@ -129,9 +130,15 @@ pub(crate) fn rows(state: &State, dictation_only: bool) -> Vec<Row> {
     rows
 }
 
-/// Under the rows: what to do next, once the person asked or wants the steps.
+/// Under the rows: what to do next for the row whose button was pressed.
 pub(crate) fn next_steps(state: &State) -> Option<permissions::Notice> {
-    permissions::notice(state).filter(|n| (state.steps || state.asked == Some(n.need)) && !n.steps.is_empty())
+    let need = state.steps?;
+    let missing = match need {
+        Need::Mic => state.mic_off(),
+        Need::Keys => !state.access.keys,
+        Need::MeetingSound => false,
+    };
+    missing.then(|| permissions::about(need, state))
 }
 
 /// The buttons of one row, in the look of Original's Settings.

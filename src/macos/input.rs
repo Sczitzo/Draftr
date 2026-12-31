@@ -83,6 +83,7 @@ extern "C" {
     fn CFRunLoopGetCurrent() -> *mut c_void;
     fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
     fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, return_after_source_handled: u8) -> i32;
+    fn CFMachPortInvalidate(port: *mut c_void);
     fn CFRelease(cf: *const c_void);
 }
 
@@ -588,6 +589,7 @@ fn spawn_event_tap_loop(core: Arc<Core>, tx: mpsc::SyncSender<TapSignal>) {
                 let src = unsafe { CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0) };
                 if src.is_null() {
                     unsafe {
+                        CFMachPortInvalidate(tap);
                         CFRelease(tap);
                         drop(Box::from_raw(ctx_ptr));
                     }
@@ -605,6 +607,9 @@ fn spawn_event_tap_loop(core: Arc<Core>, tx: mpsc::SyncSender<TapSignal>) {
                     while CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0, 0) == K_CF_RUN_LOOP_RUN_TIMED_OUT
                         && super::permissions::keys_allowed()
                     {}
+                    // This also takes it off the run loop, so nothing late can still use `ctx_ptr`.
+                    CGEventTapEnable(tap, false);
+                    CFMachPortInvalidate(tap);
                     CFRelease(src);
                     CFRelease(tap);
                     drop(Box::from_raw(ctx_ptr));

@@ -2312,7 +2312,7 @@ fn render_hero_details(
     } else if unavailable {
         ("unavailable", p.rec, false, None)
     } else if mic_off {
-        ("mic off", p.amber, false, Some("macOS has to allow the microphone first. The message above has the button for it."))
+        ("mic off", p.amber, false, Some("macOS keeps the microphone off. The message above says more."))
     } else if no_mic {
         ("no microphone", p.amber, false, Some("Connect or enable a microphone in Windows, then click Refresh mics."))
     } else if missing_saved_mic {

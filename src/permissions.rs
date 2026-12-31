@@ -39,17 +39,17 @@ pub struct Access {
 pub struct State {
     pub access: Access,
     pub macos: (u32, u32),
-    /// The person asked for the steps, or Draftr could not do it for them.
-    pub steps: bool,
+    /// The permission whose steps the person wants, or that Draftr could not turn on for them.
+    pub steps: Option<Need>,
     /// Which question the person had Draftr put to macOS since the last change.
     pub asked: Option<Need>,
-    /// "Not now", until something changes or they try to record.
+    /// "Not now", until something changes or they try to record. Saved in the settings.
     pub hidden: bool,
 }
 
 impl State {
     pub fn new(access: Access, macos: (u32, u32)) -> Self {
-        Self { access, macos, steps: false, asked: None, hidden: false }
+        Self { access, macos, steps: None, asked: None, hidden: false }
     }
 
     /// Takes in a new answer from macOS. True when it changed.
@@ -71,6 +71,7 @@ pub fn demo(name: &str) -> Option<State> {
     let (mic, keys) = match name {
         "ask" => (Mic::NotAsked, false),
         "mic" => (Mic::Denied, false),
+        "blocked" => (Mic::Restricted, false),
         "keys" => (Mic::Allowed, false),
         "fine" => (Mic::Allowed, true),
         _ => return None,
@@ -79,12 +80,18 @@ pub fn demo(name: &str) -> Option<State> {
 }
 
 /// The question to put to macOS by itself, one at a time so two windows never cover each other.
-/// `asked` holds what this run has asked already.
-pub fn next_question(access: Access, asked: &[Need]) -> Option<Need> {
-    if access.mic == Mic::NotAsked {
-        return (!asked.contains(&Need::Mic)).then_some(Need::Mic);
+/// `asked` holds what this run is done asking. Someone who turns the keys off while Draftr is open
+/// did that on purpose, so once they were on, only a button asks for them again.
+pub fn next_question(access: Access, asked: &mut Vec<Need>) -> Option<Need> {
+    if access.keys && !asked.contains(&Need::Keys) {
+        asked.push(Need::Keys);
     }
-    (!access.keys && !asked.contains(&Need::Keys)).then_some(Need::Keys)
+    let need = if access.mic == Mic::NotAsked { Need::Mic } else { Need::Keys };
+    if asked.contains(&need) {
+        return None;
+    }
+    asked.push(need);
+    Some(need)
 }
 
 /// Programs built with older Apple tools are told macOS 26 is 16, and so on. 16 to 25 never shipped.
@@ -108,8 +115,37 @@ pub fn path(need: Need, macos: (u32, u32)) -> String {
     format!("System Settings \u{2192} Privacy & Security \u{2192} {}", page(need, macos))
 }
 
-/// For when both are missing and the microphone goes first.
 pub const THEN_KEYS: &str = "After this, your talk key needs an OK too.";
+
+/// For when both are missing and the microphone goes first.
+pub fn also_keys(state: &State) -> Option<&'static str> {
+    if state.access.keys || !state.mic_off() {
+        None
+    } else if state.access.mic == Mic::Restricted {
+        Some("Your talk key and pasting are off too. Draftr's Settings has a way to allow those.")
+    } else {
+        Some(THEN_KEYS)
+    }
+}
+
+/// For the floating bar, which has room for one line and shows in every app.
+pub fn bar_words(mic: Mic) -> Option<&'static str> {
+    match mic {
+        Mic::Allowed => None,
+        Mic::NotAsked => Some("Choose Allow when macOS asks about the microphone, then try again"),
+        Mic::Denied => Some("macOS keeps the microphone off. Open Draftr to fix it"),
+        Mic::Restricted => Some("This Mac blocks the microphone for Draftr"),
+    }
+}
+
+/// What a list of microphones says when it is empty. macOS shows none before it allows them.
+pub fn no_mics(state: Option<&State>, otherwise: &'static str) -> &'static str {
+    if state.is_some_and(State::mic_off) {
+        "macOS has to allow the microphone before Draftr can list it. Home shows how."
+    } else {
+        otherwise
+    }
+}
 
 /// What a screen says about one missing permission.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -238,10 +274,24 @@ pub use crate::macos::permissions::{ask, mic_check, now, open_settings, ready_to
 mod elsewhere {
     use super::{Need, State};
 
+    #[cfg(test)]
+    thread_local! {
+        /// What macOS says about the microphone, for tests on this thread.
+        pub static PRETEND_MIC: std::cell::Cell<Option<super::Mic>> = const { std::cell::Cell::new(None) };
+    }
+
     pub fn now() -> Option<State> {
+        #[cfg(test)]
+        if let Some(mic) = PRETEND_MIC.get() {
+            return Some(State::new(super::Access { mic, keys: true }, (27, 4)));
+        }
         None
     }
     pub fn mic_check() -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(why) = PRETEND_MIC.get().and_then(super::mic_refusal) {
+            return Err(why);
+        }
         Ok(())
     }
     pub fn ask(_need: Need) {}
@@ -252,6 +302,8 @@ mod elsewhere {
 }
 #[cfg(not(target_os = "macos"))]
 pub use elsewhere::{ask, mic_check, now, open_settings, ready_to_ask};
+#[cfg(all(test, not(target_os = "macos")))]
+pub use elsewhere::PRETEND_MIC;
 
 #[cfg(test)]
 mod tests {
@@ -281,18 +333,40 @@ mod tests {
 
     #[test]
     fn it_asks_one_question_at_a_time_and_each_only_once() {
-        let new = Access { mic: Mic::NotAsked, keys: false };
-        assert_eq!(next_question(new, &[]), Some(Need::Mic));
-        // While the microphone question is open, the other one waits.
-        assert_eq!(next_question(new, &[Need::Mic]), None);
         for mic in [Mic::Allowed, Mic::Denied, Mic::Restricted] {
+            let mut asked = Vec::new();
+            let new = Access { mic: Mic::NotAsked, keys: false };
+            assert_eq!(next_question(new, &mut asked), Some(Need::Mic));
+            // While the microphone question is open, the other one waits.
+            assert_eq!(next_question(new, &mut asked), None);
             let answered = Access { mic, keys: false };
-            assert_eq!(next_question(answered, &[Need::Mic]), Some(Need::Keys), "{mic:?}");
-            assert_eq!(next_question(answered, &[Need::Mic, Need::Keys]), None, "{mic:?}");
+            assert_eq!(next_question(answered, &mut asked), Some(Need::Keys), "{mic:?}");
+            assert_eq!(next_question(answered, &mut asked), None, "{mic:?}");
         }
-        assert_eq!(next_question(ALL_GOOD, &[]), None);
+        assert_eq!(next_question(ALL_GOOD, &mut Vec::new()), None);
         // A denied microphone is never asked for: macOS would ignore it.
-        assert_eq!(next_question(Access { mic: Mic::Denied, keys: true }, &[]), None);
+        assert_eq!(next_question(Access { mic: Mic::Denied, keys: true }, &mut Vec::new()), None);
+    }
+
+    #[test]
+    fn turning_the_keys_off_on_purpose_brings_no_question() {
+        let mut asked = Vec::new();
+        assert_eq!(next_question(ALL_GOOD, &mut asked), None);
+        assert_eq!(next_question(Access { mic: Mic::Allowed, keys: false }, &mut asked), None);
+    }
+
+    #[test]
+    fn nothing_promises_what_a_managed_mac_will_not_do() {
+        let s = state(Mic::Restricted, false, (27, 4));
+        let all = [&notice(&s).unwrap().says, also_keys(&s).unwrap(), bar_words(Mic::Restricted).unwrap()].join(" ");
+        for promise in ["After this", "fix it", "Choose Allow", "turn it on"] {
+            assert!(!all.contains(promise), "{promise}: {all}");
+        }
+        assert_eq!(also_keys(&state(Mic::Denied, false, (27, 4))), Some(THEN_KEYS));
+        assert_eq!(also_keys(&state(Mic::Denied, true, (27, 4))), None);
+        assert_eq!(also_keys(&state(Mic::Allowed, false, (27, 4))), None);
+        // While macOS is asking, "off" would contradict its question.
+        assert!(bar_words(Mic::NotAsked).unwrap().contains("Allow") && !bar_words(Mic::NotAsked).unwrap().contains("off"));
     }
 
     #[test]
@@ -333,11 +407,11 @@ mod tests {
     #[test]
     fn a_new_answer_starts_the_notice_afresh() {
         let mut s = state(Mic::Denied, false, (27, 4));
-        (s.steps, s.asked, s.hidden) = (true, Some(Need::Mic), true);
+        (s.steps, s.asked, s.hidden) = (Some(Need::Mic), Some(Need::Mic), true);
         assert!(!s.update(s.access), "nothing new keeps what the person chose");
-        assert!(s.hidden && s.steps);
+        assert!(s.hidden && s.steps.is_some());
         assert!(s.update(Access { mic: Mic::Allowed, keys: false }));
-        assert_eq!((s.steps, s.asked, s.hidden), (false, None, false));
+        assert_eq!((s.steps, s.asked, s.hidden), (None, None, false));
         assert_eq!(s.macos, (27, 4));
     }
 

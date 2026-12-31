@@ -754,10 +754,14 @@ impl FirstLaunch {
     }
 
     /// Asks for the microphone before the first try, so nobody talks to a Mac that isn't listening.
-    fn mic_page(&mut self, ui: &mut Ui, p: &Palette, notice: &Notice, asked: bool, acts: &mut Vec<Act>) {
+    fn mic_page(&mut self, ui: &mut Ui, p: &Palette, notice: &Notice, acts: &mut Vec<Act>) {
         ui.vertical_centered(|ui| {
             ui.set_max_width(ui.available_width().min(620.0));
-            let end = if notice.open.is_some() { "is off" } else { "first" };
+            let end = match (notice.ask, notice.open) {
+                (Some(_), _) => "first",
+                (_, Some(_)) => "is off",
+                _ => "is blocked",
+            };
             heading(ui, p, "Your microphone ", end, 36.0);
             body(ui, p, &notice.says, 15.0, p.fg);
             if !notice.steps.is_empty() {
@@ -766,7 +770,7 @@ impl FirstLaunch {
             }
             ui.add_space(14.0);
             centered_row(ui, |ui| {
-                if let Some(label) = notice.ask.map(|l| if asked { "Ask again" } else { l }) {
+                if let Some(label) = notice.ask {
                     if big_btn(ui, p, label, true, 48.0).clicked() {
                         acts.push(Act::AskPermission(notice.need));
                     }
@@ -789,8 +793,7 @@ impl FirstLaunch {
         let english = self.english();
         let missing = view.permissions.and_then(permissions::notice);
         if let Some(notice) = missing.as_ref().filter(|n| n.need == Need::Mic && !view.recording && !view.working) {
-            let asked = view.permissions.is_some_and(|s| s.asked == Some(Need::Mic));
-            return self.mic_page(ui, p, notice, asked, acts);
+            return self.mic_page(ui, p, notice, acts);
         }
         ui.vertical_centered(|ui| {
             ui.set_max_width(ui.available_width().min(700.0));
@@ -848,13 +851,18 @@ impl FirstLaunch {
     fn end_page(&mut self, ui: &mut Ui, p: &Palette, view: &View<'_>, done: bool, acts: &mut Vec<Act>) {
         let key = view.talk_key;
         if let Some(notice) = view.permissions.and_then(permissions::notice).filter(|_| done) {
-            heading(ui, p, "Draftr needs ", "your OK", 36.0);
-            body(ui, p, &format!("{}. {}", notice.title, notice.says), 15.0, p.fg);
+            if notice.ask.is_none() && notice.open.is_none() {
+                heading(ui, p, "Your microphone ", "is blocked", 36.0);
+                body(ui, p, &notice.says, 15.0, p.fg);
+            } else {
+                heading(ui, p, "Draftr needs ", "your OK", 36.0);
+                body(ui, p, &format!("{}. {}", notice.title, notice.says), 15.0, p.fg);
+            }
             for (i, step) in notice.steps.iter().enumerate() {
                 body(ui, p, &format!("{}. {step}", i + 1), 14.0, p.fg);
             }
-            if notice.need == Need::Mic && view.permissions.is_some_and(|s| !s.access.keys) {
-                body(ui, p, permissions::THEN_KEYS, 14.0, p.fg);
+            if let Some(also) = view.permissions.and_then(permissions::also_keys) {
+                body(ui, p, also, 14.0, p.fg);
             }
             ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| {

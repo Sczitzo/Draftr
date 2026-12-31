@@ -135,8 +135,7 @@ pub fn watch(changed: impl Fn() + Send + 'static) {
                 changed();
             }
             if READY.load(Ordering::Acquire) {
-                if let Some(need) = next_question(access, &asked) {
-                    asked.push(need);
+                if let Some(need) = next_question(access, &mut asked) {
                     ask(need);
                 }
             }

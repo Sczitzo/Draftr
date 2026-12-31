@@ -22,7 +22,7 @@
 ### macOS package & parity details
 
 - Bundles `Draftr.app` with Metal-accelerated `draftr-whisper-worker`, `draftr-cli`, `draftr mcp`, and Apple `SpeechAnalyzer` helper (`draftr-apple-speech` on macOS 26+), plus single-instance `.instance.lock` protection for 8 GB+ unified-memory Macs.
-- First launch & Gatekeeper: `Draftr.app` uses free ad-hoc signing (not Apple-notarized). Verify SHA-256, drag to Applications, then run `xattr -cr /Applications/Draftr.app` or click Open Anyway in System Settings → Privacy & Security. Grant Microphone and Accessibility (plus System Audio Recording for Meetings).
+- First launch & Gatekeeper: `Draftr.app` uses free ad-hoc signing (not Apple-notarized). Verify SHA-256, drag to Applications, then run `xattr -cr /Applications/Draftr.app` or click Open Anyway in System Settings → Privacy & Security. Grant Microphone and Accessibility (called Device Control and Data Access on macOS 27.0 to 27.2, and System & App Protection Override from 27.3), plus System Audio Recording for Meetings.
 - Parity: Dictation, native `NSPanel` Lantern, Command Mode, bot-free Meetings (CoreAudio Process Tap), 7-format `AVAssetReader` file import, Built-in Metal AI / Ollama / Cloud BYOK, Prompt Lab, Rewrite text, Scratchpad, Tasks, Insights, and local CLI/MCP run natively. Currently Windows-only: Ask Screen screenshot capture, Media Auto-Pause, `draftr://` deep links, WMA decoding, and in-place binary self-updating.
 
 ## Benchmarks and methodology

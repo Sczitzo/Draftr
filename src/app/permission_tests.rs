@@ -39,6 +39,7 @@ fn a_missing_permission_is_clear_in_every_look_and_window() {
                 ("keys", "Your talk key and pasting are off", &["Open System Settings", "Ask again", "Steps", "Not now"][..]),
                 ("mic", "The microphone is off for Draftr", &["Open microphone settings", "Steps", "Not now"]),
                 ("ask", "Draftr needs your microphone", &["Allow microphone", "Not now"]),
+                ("blocked", "This Mac blocks the microphone", &["Not now"]),
             ] {
                 let at = format!("{name} {look:?} {window:?}");
                 app.dictate_ui.permissions = permissions::demo(name);
@@ -95,8 +96,10 @@ fn each_button_leads_to_the_next_step() {
     press(&stage, &mut app, "Fix it");
     assert!(stage.run(&mut app, vec![]).says(steps));
 
+    app.dictate_ui.permissions = permissions::demo("keys");
+    assert!(!stage.run(&mut app, vec![]).says(steps));
     press(&stage, &mut app, "Open System Settings");
-    assert!(state(&app).steps);
+    assert!(stage.run(&mut app, vec![]).says(steps), "the steps stay readable next to System Settings");
 
     // Allowed in System Settings while Draftr is open: the message goes away by itself.
     app.permissions_are(Access { mic: Mic::Allowed, keys: true });
@@ -130,12 +133,115 @@ fn a_blocked_microphone_never_starts_a_recording() {
 
 #[test]
 fn an_answer_clears_the_error_it_caused() {
-    let (path, mut app) = mac("permissions-error", permissions::demo("mic"));
-    let error = format!("Couldn't start recording: {}.", permissions::mic_refusal(Mic::Denied).unwrap());
-    app.core.shared.lock().unwrap().recording_error = error.clone();
-    app.snap.recording_error = error;
+    // A no counts too: "Choose Allow" next to "macOS won't ask again" would contradict itself.
+    for (before, answer) in [(Mic::Denied, Mic::Allowed), (Mic::NotAsked, Mic::Denied), (Mic::NotAsked, Mic::Allowed)] {
+        let (path, mut app) = mac("permissions-error", Some(State::new(Access { mic: before, keys: true }, (27, 4))));
+        let error = format!("Couldn't start recording: {}.", permissions::mic_refusal(before).unwrap());
+        app.core.shared.lock().unwrap().recording_error = error.clone();
+        app.snap.recording_error = error.clone();
+        app.mic_quiz.error = Some(error);
+        app.permissions_are(Access { mic: answer, keys: true });
+        assert!(app.snap.recording_error.is_empty() && app.mic_quiz.error.is_none(), "{before:?} {answer:?}");
+        assert!(app.core.shared.lock().unwrap().recording_error.is_empty(), "{before:?} {answer:?}");
+        drop(app);
+        close_policy_tests::remove_test_profile(&path);
+    }
+}
+
+#[test]
+fn every_start_in_the_app_leads_to_the_fix() {
+    let (path, mut app) = mac("permissions-starts", None);
+    let ctx = egui::Context::default();
+    let notes = app.scratchpad_ui.selected_note_id;
+    for (name, action, from) in [
+        ("home", UiAction::StartDictation, Page::Insights),
+        ("meeting", UiAction::MeetingStart, Page::Meetings),
+        ("note", UiAction::ScratchpadStartDictation, Page::Scratchpad),
+        ("mic check", UiAction::MicQuizOpen, Page::Settings),
+    ] {
+        app.dictate_ui.permissions = permissions::demo("mic");
+        app.core.shared.lock().unwrap().outcome = None;
+        app.page = from;
+        app.handle_actions(&ctx, vec![action]);
+        assert!(app.page == Page::Dictate, "{name}: Home has the way to fix it");
+        assert_eq!(state(&app).steps, Some(Need::Mic), "{name}");
+        assert!(!app.mic_quiz.open && !app.meeting_ui.active, "{name}");
+        assert_eq!(app.scratchpad_ui.selected_note_id, notes, "{name}: no empty note");
+        // Nobody looks at the window when they start a meeting from the menu bar.
+        let said = app.core.shared.lock().unwrap().outcome.clone().map(|o| o.0);
+        assert_eq!(said.as_deref(), permissions::bar_words(Mic::Denied), "{name}");
+    }
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+/// Command Mode and Ask Screen run on their own thread, so this reads the source.
+#[test]
+fn every_failed_start_says_why_on_the_floating_bar() {
+    let source = include_str!("../engine.rs");
+    let starts: Vec<_> = source.match_indices("format!(\"Couldn't start ").filter(|(i, _)| source[*i..].lines().next().unwrap().contains("recording: {e}")).collect();
+    assert_eq!(starts.len(), 3);
+    for (i, _) in starts {
+        let rest: String = source[i..].lines().take(6).collect();
+        assert!(rest.contains("say_why_no_microphone()"), "{rest}");
+    }
+}
+
+/// macOS gives a blocked app silence instead of an error, so each way in has to look first.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn a_blocked_microphone_is_never_opened() {
+    use crate::audio::{MicLevelMonitor, Recorder};
+    for mic in [Mic::NotAsked, Mic::Denied, Mic::Restricted] {
+        permissions::PRETEND_MIC.set(Some(mic));
+        let why = permissions::mic_refusal(mic).unwrap();
+        let recorder = Recorder::spawn(Default::default());
+        assert_eq!(recorder.start_with_options("", false).unwrap_err(), why);
+        assert_eq!(MicLevelMonitor::start("").err().unwrap(), format!("Couldn't use the microphone: {why}."));
+        permissions::PRETEND_MIC.set(None);
+    }
+}
+
+#[test]
+fn not_now_lasts_and_any_change_takes_it_back() {
+    let (path, mut app) = mac("permissions-later", permissions::demo("keys"));
+    let ctx = egui::Context::default();
+    app.handle_actions(&ctx, vec![UiAction::HidePermissionNotice]);
+    assert!(app.settings.permission_notice_hidden);
+    let saved = serde_json::to_string(&app.settings).unwrap();
+    assert!(serde_json::from_str::<crate::storage::Settings>(&saved).unwrap().permission_notice_hidden);
+    app.handle_actions(&ctx, vec![UiAction::ShowPermissionSteps]);
+    assert!(!app.settings.permission_notice_hidden);
+
+    app.handle_actions(&ctx, vec![UiAction::HidePermissionNotice]);
     app.permissions_are(Access { mic: Mic::Allowed, keys: true });
-    assert!(app.snap.recording_error.is_empty() && app.core.shared.lock().unwrap().recording_error.is_empty());
+    assert!(!app.settings.permission_notice_hidden);
+    // Taken away later, for example by an update: the full message is back.
+    app.permissions_are(Access { mic: Mic::Allowed, keys: false });
+    let stage = Stage::at(&mut app, Look::Original, SMALL, Page::Dictate);
+    assert!(stage.run(&mut app, vec![]).named.iter().any(|(n, _)| n == "Open System Settings"));
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+fn an_empty_list_never_sends_a_mac_to_windows_settings() {
+    let (path, mut app) = mac("permissions-list", None);
+    app.settings_ui.section = SettingsSection::General;
+    let ctx = egui::Context::default();
+    for look in LOOKS {
+        app.dictate_ui.permissions = permissions::demo("ask");
+        app.mics.clear();
+        let stage = Stage::at(&mut app, look, SMALL, Page::Settings);
+        app.settings_ui.page.to = Some("microphone");
+        stage.run(&mut app, vec![]);
+        let seen = stage.run(&mut app, vec![]);
+        for wrong in ["No microphone detected", "I can't find a microphone"] {
+            assert!(!seen.says(wrong), "{look:?}: {wrong}");
+        }
+        app.handle_actions(&ctx, vec![UiAction::RefreshMics]);
+        assert_eq!(state(&app).asked, Some(Need::Mic), "{look:?}: looking again asks macOS");
+    }
     drop(app);
     close_policy_tests::remove_test_profile(&path);
 }
@@ -175,9 +281,33 @@ fn settings_shows_every_permission_with_a_way_to_change_it() {
         assert_eq!(state(&app).asked, Some(Need::Keys), "{window:?}");
         assert!(stage.run(&mut app, vec![]).says("Choose Override System Protections"), "{window:?}");
     }
+    // Each row's button explains that row, even while the microphone is missing too.
+    for name in ["mic", "ask", "blocked"] {
+        app.dictate_ui.permissions = permissions::demo(name);
+        let stage = Stage::at(&mut app, Look::Original, SMALL, Page::Settings);
+        app.handle_actions(&stage.ctx, vec![UiAction::OpenPermissionSettings(Need::Keys)]);
+        assert!(stage.run(&mut app, vec![]).says("Choose Override System Protections"), "{name}");
+    }
     app.dictate_ui.permissions = None;
     let stage = Stage::at(&mut app, Look::Original, SMALL, Page::Settings);
     assert!(!stage.run(&mut app, vec![]).says("Mac permissions"), "not on Windows");
+    drop(app);
+    close_policy_tests::remove_test_profile(&path);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn the_newer_settings_page_has_the_same_rows() {
+    let (path, mut app) = mac("permissions-newer", None);
+    for look in [Look::CommandDeck, Look::Line] {
+        app.dictate_ui.permissions = permissions::demo("mic");
+        let stage = Stage::at(&mut app, look, SMALL, Page::Settings);
+        app.settings_ui.page.to = Some("permissions");
+        stage.run(&mut app, vec![]);
+        assert!(stage.run(&mut app, vec![]).says("Talk key and pasting"), "{look:?}");
+        press(&stage, &mut app, "Ask again: Talk key and pasting");
+        assert!(stage.run(&mut app, vec![]).says("Choose Override System Protections"), "{look:?}");
+    }
     drop(app);
     close_policy_tests::remove_test_profile(&path);
 }
@@ -191,6 +321,8 @@ fn the_first_launch_asks_before_the_first_try() {
             ("keys", Moment::Voice, "Press the button", "Press to speak"),
             ("keys", Moment::End(true), "System & App Protection Override", "Open System Settings"),
             ("mic", Moment::End(true), permissions::THEN_KEYS, "Open microphone settings"),
+            ("blocked", Moment::Voice, "manages it can change it", "Skip this"),
+            ("blocked", Moment::End(true), "Settings has a way", "Open Draftr"),
             ("fine", Moment::End(true), "Talk anywhere", "Open Draftr"),
         ] {
             let at = format!("{name} {moment:?} {width}");
@@ -204,7 +336,7 @@ fn the_first_launch_asks_before_the_first_try() {
             stage.run(&mut app, vec![]);
             stage.run(&mut app, vec![]);
             let seen = stage.run(&mut app, vec![]);
-            assert!(seen.says(words), "{at}: {words}");
+            assert!(seen.says(words), "{at}: {words} in {:?}", seen.texts);
             for (text, place) in &seen.texts {
                 assert!(place.left() >= 0.0 && place.right() <= width, "{at}: {text:?} runs off the window");
             }
@@ -214,7 +346,9 @@ fn the_first_launch_asks_before_the_first_try() {
             if name == "ask" {
                 stage.press(&mut app, place.center());
                 assert_eq!(state(&app).asked, Some(Need::Mic), "{at}");
-                assert!(stage.run(&mut app, vec![]).says("macOS should be asking now"), "{at}");
+                let seen = stage.run(&mut app, vec![]);
+                assert!(seen.says("macOS should be asking now"), "{at}");
+                assert!(!seen.named.iter().any(|(n, _)| n == "Ask again"), "{at}: macOS asks once");
             }
             app.first_launch = None;
             drop(app);

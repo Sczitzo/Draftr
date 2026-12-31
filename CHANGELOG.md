@@ -10,8 +10,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Draftr says when macOS is blocking your talk key, pasting or the microphone. The message is on Home, with a button that opens the right page in System Settings and the steps for your version of macOS. It goes away once you allow it. Before, the talk key just did nothing.
 - Draftr asks macOS for the permissions it can, one at a time, and only after you have read its privacy screen. **Ask again** repeats the question for the talk key. macOS asks for the microphone only once, so after a no Draftr shows you where to turn it on.
-- Settings lists each Mac permission and whether it is on.
+- **Not now** shrinks the message to one line and stays that way after a restart, so Draftr doesn't ask at every start.
+- Settings lists the microphone and the talk key permission and whether each is on. It also opens the page for call audio, which macOS doesn't let Draftr check.
 - The main window opens while macOS asks about the microphone. It could stay hidden until you answered.
+
+### Everywhere
+
 - In a small window, the first launch no longer cuts off the words on its "try it" page.
 
 ### Windows

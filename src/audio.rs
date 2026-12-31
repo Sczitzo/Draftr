@@ -385,7 +385,7 @@ pub struct MicLevelMonitor {
 
 impl MicLevelMonitor {
     pub fn start(device: &str) -> Result<Self, String> {
-        crate::permissions::mic_check()?;
+        crate::permissions::mic_check().map_err(|why| format!("Couldn't use the microphone: {why}."))?;
         let level = Arc::new(AtomicU32::new(0));
         let level_bg = Arc::clone(&level);
         let device_owned = device.to_owned();
@@ -1536,7 +1536,7 @@ impl MeetingRecorder {
         include_system_audio: bool,
         gen: u64,
     ) -> Result<MeetingStartInfo, String> {
-        crate::permissions::mic_check()?;
+        crate::permissions::mic_check().map_err(|why| format!("Couldn't start recording: {why}."))?;
         let (t, r) = mpsc::channel();
         let abandoned = Arc::new(AtomicBool::new(false));
         let _ = self.tx.send(MeetingCmd::Start(

@@ -316,7 +316,7 @@ const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         section: SettingsSection::System,
         title: "Mac permissions",
         location: "System",
-        keywords: "permission permissions allow access privacy microphone mic accessibility device control system app protection override hotkey talk key paste screen audio recording macos mac ask again",
+        keywords: "permission permissions allow access privacy microphone mic accessibility device control system app protection override hotkey talk key paste screen audio recording macos mac denied blocked",
         dictation_only_ok: true,
         target: SettingsSearchTarget::Tab,
         target_key: PERMISSIONS_KEY,
@@ -3454,9 +3454,10 @@ fn render_general_dictation_card(
             ui.add_space(4.0);
             ui.add(
                 egui::Label::new(
-                    RichText::new(
+                    RichText::new(crate::permissions::no_mics(
+                        state.permissions.as_ref(),
                         "No microphone detected. Plug in a mic or check Windows sound settings, then choose Refresh.",
-                    )
+                    ))
                     .size(12.0)
                     .color(Palette::ensure_text_aa(p.amber, p.surface, p.fg)),
                 )
