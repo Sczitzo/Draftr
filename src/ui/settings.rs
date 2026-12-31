@@ -9483,6 +9483,7 @@ pub(crate) fn render_system_permissions_card(ui: &mut Ui, p: &Palette, view: &Ui
             }
         });
     });
+    view.tour_registry.track("settings.permissions", &card.response);
     maybe_highlight_search_target(ui, p, state, PERMISSIONS_KEY, card.response.rect);
     ui.add_space(12.0);
 }

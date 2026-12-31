@@ -32,7 +32,7 @@ pub(super) const TALK: &[Def] = &[
 ];
 
 pub(super) const APP: &[Def] = &[
-    def("permissions", Group::Privacy, "Mac permissions", "permission allow access microphone accessibility device control system app protection override hotkey talk key paste screen audio recording denied blocked macos", mac_permissions),
+    def("permissions", Group::Privacy, "Mac permissions", "permission allow access microphone accessibility device control system app protection override hotkey talk key paste screen audio recording denied blocked macos", mac_permissions).tour(&["settings.permissions"]),
     def("screen-sharing", Group::Privacy, "Hide me from screen sharing", "screen share exclude capture obs zoom teams meet recording privacy", screen_sharing),
     def("clear-drafts", Group::Privacy, "Clear drafts and kept text", "delete remove erase recovery drafts", clear_drafts).full(),
     def("clear-history", Group::Privacy, "Clear history", "delete remove erase dictation history voice profile privacy", clear_history),
