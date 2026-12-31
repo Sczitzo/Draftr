@@ -20,7 +20,7 @@ jobs:
         env:
           KIND: ${{ matrix.kind }}
         run: |
-          set -uo pipefail
+          set +e; set -uo pipefail
           source scripts/mac-lib.sh
           W="$(mktemp -d)"; mkdir "$W/m"
           now() { perl -MTime::HiRes=time -e 'printf "%.1f", time'; }
