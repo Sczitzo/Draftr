@@ -82,6 +82,7 @@ fn every_setting_can_be_shown_and_found_by_its_name() {
     let (path, mut app) = settings("look-settings-find");
     let all: Vec<_> = page::places(false).collect();
     assert_eq!(all.len(), all.iter().map(|p| p.0).collect::<std::collections::BTreeSet<_>>().len(), "two settings have the same id");
+    app.dictate_ui.permissions = crate::permissions::demo("fine").filter(|_| crate::permissions::ON_MAC);
     let mut wrong = Vec::new();
     for look in LOOKS {
         for window in [WIDE, SMALL, ONLY] {
@@ -107,6 +108,7 @@ fn every_setting_can_be_shown_and_found_by_its_name() {
                     "links" => "Open draftr:// links",
                     "updates" => "Draftr 1.",
                     "command-line" => "ommand line",
+                    "permissions" => "Talk key and pasting",
                     _ => title,
                 };
                 if !seen.contains(shown) {

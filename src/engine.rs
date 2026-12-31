@@ -2286,6 +2286,13 @@ impl Core {
         self.repaint();
     }
 
+    /// They can be in any app, where only the floating bar can say that macOS blocks the microphone.
+    pub(crate) fn say_why_no_microphone(&self) {
+        if let Some(words) = crate::permissions::now().and_then(|s| crate::permissions::bar_words(s.access.mic)) {
+            self.set_outcome(words, 6.0);
+        }
+    }
+
     #[allow(dead_code)]
     pub fn unload_local_ai(&self) {
         self.send(Cmd::UnloadLocalAi);
@@ -5027,6 +5034,7 @@ fn handle_dictation_start(
             let message = format!("Couldn't start recording: {e}.");
             core.shared.lock().unwrap().recording_error = message.clone();
             core.set_status(message);
+            core.say_why_no_microphone();
             core.cue(Cue::Error);
         }
     }
@@ -5300,6 +5308,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         let message = format!("Couldn't start Command Mode recording: {e}.");
                         core.shared.lock().unwrap().recording_error = message.clone();
                         core.set_status(message);
+                        core.say_why_no_microphone();
                         core.cue(Cue::Error);
                     }
                 }
@@ -5739,6 +5748,7 @@ fn controller(core: Arc<Core>, rx: Receiver<Cmd>) {
                         let message = format!("Couldn't start Screen Assistant recording: {e}.");
                         core.shared.lock().unwrap().recording_error = message.clone();
                         core.set_status(message);
+                        core.say_why_no_microphone();
                         core.cue(Cue::Error);
                     }
                 }

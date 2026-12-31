@@ -16,6 +16,7 @@ pub mod insights_view;
 pub(crate) mod look_pages;
 pub mod meetings_history;
 pub(crate) mod meeting_approval;
+pub(crate) mod permission_notice;
 pub mod personalize;
 pub mod presets;
 pub mod report_modal;
@@ -752,6 +753,22 @@ pub struct DictateUiState {
     pub landed: Option<dictate_lab::talk::Landed>,
     /// Your words have the place of the dashboard.
     pub talking: bool,
+    /// What macOS allows. `None` on Windows.
+    pub permissions: Option<crate::permissions::State>,
+    /// Why the talk key is off on a Mac that allows it, for example a password field somewhere.
+    pub key_trouble: String,
+}
+
+impl DictateUiState {
+    /// macOS doesn't let Draftr use the microphone.
+    pub fn mic_off(&self) -> bool {
+        self.permissions.is_some_and(|s| s.mic_off())
+    }
+
+    /// macOS doesn't let Draftr notice the talk key or paste.
+    pub fn keys_off(&self) -> bool {
+        self.permissions.is_some_and(|s| !s.access.keys)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1026,6 +1043,8 @@ pub struct SettingsUiState {
     pub page: settings::page::PageState,
     /// Refresh from the saved permission before rendering either settings layout.
     pub mcp_access_warning: Option<&'static str>,
+    /// What macOS allows. `None` on Windows.
+    pub permissions: Option<crate::permissions::State>,
     pub section: SettingsSection,
     pub filter: String,
     pub claude_model_input: String,
@@ -1492,6 +1511,11 @@ pub enum UiAction {
     DismissAssistantReply,
     ClearDictateSandbox,
     ClearRecordingError,
+    /// Have macOS ask for a permission.
+    AskPermission(crate::permissions::Need),
+    OpenPermissionSettings(crate::permissions::Need),
+    ShowPermissionSteps,
+    HidePermissionNotice,
     OpenAudioFilePicker,
     ImportAudioFile(std::path::PathBuf),
     CancelAudioFileImport,

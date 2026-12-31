@@ -685,6 +685,10 @@ pub struct Settings {
     /// The talk key and the button on Home still open it. Starting a download takes this back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub speech_setup_declined: bool,
+    /// "Not now" on a Mac's missing permission. Home keeps one line about it, and Draftr doesn't
+    /// ask macOS by itself. Any change to the permissions takes this back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub permission_notice_hidden: bool,
     #[serde(flatten)]
     pub extra_fields: serde_json::Map<String, serde_json::Value>,
 }
@@ -1225,6 +1229,7 @@ impl Default for Settings {
             privacy_notice_pending: false,
             first_launch_pending: false,
             speech_setup_declined: false,
+            permission_notice_hidden: false,
             extra_fields: serde_json::Map::new(),
         }
     }

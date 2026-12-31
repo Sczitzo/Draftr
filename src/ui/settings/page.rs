@@ -181,7 +181,7 @@ impl Def {
         Self { tour, ..self }
     }
     fn seen(&self, dictation_only: bool) -> bool {
-        !dictation_only || !(self.full || self.group.full())
+        (!dictation_only || !(self.full || self.group.full())) && (self.id != "permissions" || crate::permissions::ON_MAC)
     }
 }
 

@@ -32,6 +32,7 @@ pub(super) const TALK: &[Def] = &[
 ];
 
 pub(super) const APP: &[Def] = &[
+    def("permissions", Group::Privacy, "Mac permissions", "permission allow access microphone accessibility device control system app protection override hotkey talk key paste screen audio recording denied blocked macos", mac_permissions),
     def("screen-sharing", Group::Privacy, "Hide me from screen sharing", "screen share exclude capture obs zoom teams meet recording privacy", screen_sharing),
     def("clear-drafts", Group::Privacy, "Clear drafts and kept text", "delete remove erase recovery drafts", clear_drafts).full(),
     def("clear-history", Group::Privacy, "Clear history", "delete remove erase dictation history voice profile privacy", clear_history),
@@ -251,7 +252,8 @@ fn microphone(ui: &mut Ui, cx: &mut Cx<'_, '_>) {
         }
     });
     if view.mics.is_empty() {
-        cx.warn(ui, "I can't find a microphone. Plug one in or check Windows sound settings, then press Look again.");
+        let words = "I can't find a microphone. Plug one in or check Windows sound settings, then press Look again.";
+        cx.warn(ui, crate::permissions::no_mics(cx.st.permissions.as_ref(), words));
     }
 }
 
@@ -471,6 +473,33 @@ pub(crate) fn shortcut_rows<'a>(view: &'a UiView<'_>) -> Vec<(&'a str, &'static 
         ]);
     }
     rows
+}
+
+/// What macOS lets Draftr do, with a way to change each answer.
+fn mac_permissions(ui: &mut Ui, cx: &mut Cx<'_, '_>) {
+    use crate::ui::permission_notice::{next_steps, rows, steps, OPEN};
+    let Some(now) = cx.st.permissions else { return };
+    for (i, row) in rows(&now, cx.view.settings.dictation_only).into_iter().enumerate() {
+        if i > 0 {
+            cx.line(ui);
+        }
+        let labels: Vec<&str> = row.ask.into_iter().chain(row.open.then_some(OPEN)).collect();
+        cx.row(ui, row.name, &row.now, row_width(ui, &labels), |ui, cx| {
+            if let Some(ask) = row.ask {
+                if cx.button(ui, ask, &format!("{ask}: {}", row.name), true, "").clicked() {
+                    cx.out.push(UiAction::AskPermission(row.need));
+                }
+            }
+            if row.open && cx.button(ui, OPEN, &format!("Open settings: {}", row.name), true, "").clicked() {
+                cx.out.push(UiAction::OpenPermissionSettings(row.need));
+            }
+        });
+    }
+    if let Some(next) = next_steps(&now) {
+        note(ui, cx.p, &next.says);
+        steps(ui, &next.steps, 13.5, cx.p.fg);
+        ui.add_space(11.0);
+    }
 }
 
 fn screen_sharing(ui: &mut Ui, cx: &mut Cx<'_, '_>) {

@@ -2733,7 +2733,7 @@ pub fn render_slim_app_preferences(
             ) {
                 return;
             }
-            render_unified_hotkeys_card(ui, p, view, actions);
+            render_unified_hotkeys_card(ui, p, view, settings_ui.permissions.as_ref(), actions);
             if !view.settings.dictation_only {
                 ui.add_space(12.0);
                 settings::render_screen_assistant_summary_card(ui, p, view, settings_ui);
@@ -2744,6 +2744,7 @@ pub fn render_slim_app_preferences(
             settings::render_system_shortcuts_card(ui, p, view);
         }
         SlimPrefsTab::SystemConnections => {
+            settings::render_system_permissions_card(ui, p, view, settings_ui, actions);
             settings::render_system_updates_card(ui, p, view, actions);
             settings::render_codex_live_setup(ui, p, view, actions);
             if !view.settings.dictation_only {
@@ -2860,6 +2861,7 @@ fn render_unified_hotkeys_card(
     ui: &mut Ui,
     p: &Palette,
     view: &UiView<'_>,
+    permissions: Option<&crate::permissions::State>,
     actions: &mut Vec<UiAction>,
 ) {
     widgets::frame_titled(
@@ -2976,9 +2978,10 @@ fn render_unified_hotkeys_card(
                     ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(
+                            RichText::new(crate::permissions::no_mics(
+                                permissions,
                                 "No microphone detected. Plug in a mic or check Windows sound settings, then choose Refresh.",
-                            )
+                            ))
                             .size(12.0)
                             .color(Palette::ensure_text_aa(p.amber, p.surface, p.fg)),
                         )

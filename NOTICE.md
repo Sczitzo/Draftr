@@ -56,7 +56,7 @@ Optional on-demand local Zonos speech engine (launched strictly on demand as an 
 
 macOS platform dependencies (`aarch64-apple-darwin`, MIT / Apache-2.0):
 - libc v0.2.191 (https://github.com/rust-lang/libc, MIT OR Apache-2.0 License)
-- objc2 v0.6.5, objc2-foundation v0.3.2, objc2-app-kit v0.3.2 (https://github.com/madsmtm/objc2, MIT License)
+- objc2 v0.6.5, objc2-foundation v0.3.2, objc2-app-kit v0.3.2, block2 v0.6.2 (https://github.com/madsmtm/objc2, MIT License)
 - whisper.cpp (https://github.com/ggml-org/whisper.cpp, release `v1.9.6`, MIT License; compiled statically with Metal support as `Draftr.app/Contents/Helpers/draftr-whisper-worker`)
 - Apple SpeechAnalyzer / SpeechTranscriber (macOS 26+ Apple OS system framework helper `draftr-apple-speech` compiled from `tools/macos/draftr_apple_speech.swift`, Apple SDK frameworks only)
 - Optional native Qwen3-ASR 0.6B speech engine (`~/Library/Application Support/Draftr/runtimes/qwen3-asr/draftr-qwen3-asr-server` and `models/speech/qwen3-asr-0.6b/`):

@@ -51,6 +51,7 @@ mod media_duck;
 mod meeting;
 mod meeting_qa;
 mod models;
+mod permissions;
 mod project_context;
 #[cfg(target_os = "macos")]
 mod qwen3_asr;
@@ -276,6 +277,7 @@ fn main() -> eframe::Result<()> {
             "--demo-recording" => opts.demo_recording = true,
             "--demo-polishing" => opts.demo_polishing = true,
             "--demo-score-tooltip" => opts.demo_score_tooltip = true,
+            "--demo-permissions" => opts.demo_permissions = args.next().and_then(|v| permissions::demo(&v)),
             other => {
                 if let Some(clean) = sanitize_deeplink_uri(other) {
                     if deeplink_uri.is_none() {
